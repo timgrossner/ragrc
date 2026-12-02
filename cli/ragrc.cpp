@@ -1,0 +1,433 @@
+#include <algorithm>
+#include <cerrno>
+#include <charconv>
+#include <chrono>
+#include <cstring>
+#include <deque>
+#include <iomanip>
+#include <iostream>
+#include <optional>
+#include <poll.h>
+#include <sstream>
+#include <string>
+#include <ctime>
+#include <vector>
+
+#include <netdb.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include "ragtime/broadcast/BroadcastChat.h"
+#include "ragtime/link/Data2GLink.h"
+#include "ragtime/link/HostLink.h"
+#include "ragtime/protocol/Stream.h"
+
+namespace
+{
+
+using ragtime::broadcast::BroadcastChat;
+using ragtime::broadcast::Message;
+using ragtime::link::HostLink;
+
+struct Options
+{
+    std::string host = "127.0.0.1";
+    int kissPort = 8100;
+    int commandPort = 8300;
+    std::string call;
+    std::string locator;
+    std::optional<std::string> once;
+    bool listenAfterOnce = false;
+};
+
+void usage(std::ostream& out)
+{
+    out << "Usage: ragrc --call CALL [--host HOST] [--kiss-port PORT] "
+           "[--command-port PORT] [--locator GRID] [--once MESSAGE] [--listen]\n"
+           "Connect to data2g-host, send broadcast text, and print received chat.\n"
+           "Without --once, type messages on stdin; Ctrl-D exits.\n"
+           "With --listen, stay connected after --once and keep printing received chat.\n";
+}
+
+bool portValue(const char* text, int& out)
+{
+    int value = 0;
+    const char* end = text + std::strlen(text);
+    auto parsed = std::from_chars(text, end, value);
+    if (parsed.ec != std::errc() || parsed.ptr != end || value < 1 || value > 65535) return false;
+    out = value;
+    return true;
+}
+
+bool parse(int argc, char** argv, Options& options)
+{
+    for (int i = 1; i < argc; ++i)
+    {
+        std::string arg = argv[i];
+        if (arg == "--help" || arg == "-h")
+        {
+            usage(std::cout);
+            return false;
+        }
+        if (arg == "--listen")
+        {
+            options.listenAfterOnce = true;
+            continue;
+        }
+        if (i + 1 >= argc)
+        {
+            std::cerr << "Missing value for " << arg << "\n";
+            return false;
+        }
+        const char* value = argv[++i];
+        if (arg == "--host") options.host = value;
+        else if (arg == "--call") options.call = value;
+        else if (arg == "--locator") options.locator = value;
+        else if (arg == "--once") options.once = value;
+        else if (arg == "--kiss-port")
+        {
+            if (!portValue(value, options.kissPort))
+            {
+                std::cerr << "Invalid KISS port: " << value << "\n";
+                return false;
+            }
+        }
+        else if (arg == "--command-port")
+        {
+            if (!portValue(value, options.commandPort))
+            {
+                std::cerr << "Invalid command port: " << value << "\n";
+                return false;
+            }
+        }
+        else
+        {
+            std::cerr << "Unknown option: " << arg << "\n";
+            usage(std::cerr);
+            return false;
+        }
+    }
+    if (options.call.empty())
+    {
+        std::cerr << "--call is required\n";
+        usage(std::cerr);
+        return false;
+    }
+    return true;
+}
+
+int connectTcp(const std::string& host, int port)
+{
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* addresses = nullptr;
+    const std::string service = std::to_string(port);
+    int rc = getaddrinfo(host.c_str(), service.c_str(), &hints, &addresses);
+    if (rc != 0)
+    {
+        std::cerr << "Cannot resolve " << host << ": " << gai_strerror(rc) << "\n";
+        return -1;
+    }
+    int fd = -1;
+    for (addrinfo* address = addresses; address != nullptr; address = address->ai_next)
+    {
+        fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+        if (fd < 0) continue;
+        if (connect(fd, address->ai_addr, address->ai_addrlen) == 0) break;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(addresses);
+    if (fd < 0) std::cerr << "Cannot connect to " << host << ":" << port << ": " << std::strerror(errno) << "\n";
+    return fd;
+}
+
+bool sendAll(int fd, const uint8_t* bytes, size_t length)
+{
+    size_t sent = 0;
+    while (sent < length)
+    {
+        ssize_t count = send(fd, bytes + sent, length - sent, MSG_NOSIGNAL);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return false;
+        sent += static_cast<size_t>(count);
+    }
+    return true;
+}
+
+bool sendAll(int fd, const std::string& text)
+{
+    return sendAll(fd, reinterpret_cast<const uint8_t*>(text.data()), text.size());
+}
+
+std::string statusName(Message::State state)
+{
+    switch (state)
+    {
+        case Message::State::Queued: return "Queued";
+        case Message::State::Sending: return "Sending";
+        case Message::State::Held: return "Waiting for channel";
+        case Message::State::Sent: return "Sent";
+        case Message::State::NotSent: return "Not sent";
+        case Message::State::Cancelled: return "Cancelled";
+        case Message::State::Acknowledged: return "Acknowledged";
+        case Message::State::Heard: return "Heard";
+    }
+    return "Unknown";
+}
+
+std::string clockText(uint64_t unixSeconds)
+{
+    const std::time_t timestamp = static_cast<std::time_t>(unixSeconds);
+    std::tm localTime{};
+    localtime_r(&timestamp, &localTime);
+    std::ostringstream out;
+    out << std::put_time(&localTime, "%H:%M");
+    return out.str();
+}
+
+void printChatLine(const std::string& callsign, const std::string& text, uint64_t unixSeconds)
+{
+    const bool color = isatty(STDOUT_FILENO);
+    if (color) std::cout << "\033[36m";
+    std::cout << "[" << clockText(unixSeconds) << "]";
+    if (color) std::cout << "\033[0m <\033[1;32m";
+    else std::cout << " <";
+    std::cout << callsign;
+    if (color) std::cout << "\033[0m> ";
+    else std::cout << "> ";
+    std::cout << text << "\n" << std::flush;
+}
+
+void printSystem(const std::string& text)
+{
+    if (isatty(STDOUT_FILENO)) std::cout << "\033[1;33m";
+    std::cout << "*** " << text;
+    if (isatty(STDOUT_FILENO)) std::cout << "\033[0m";
+    std::cout << "\n" << std::flush;
+}
+
+uint64_t nowMs()
+{
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::system_clock::now().time_since_epoch())
+                                     .count());
+}
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    Options options;
+    if (!parse(argc, argv, options)) return argc > 1 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h") ? 0 : 2;
+
+    const std::string normalized = ragtime::protocol::normalCallsign(options.call);
+    if (normalized.empty())
+    {
+        std::cerr << "Invalid callsign: " << options.call << "\n";
+        return 2;
+    }
+    HostLink link({normalized, true, false});
+    BroadcastChat chat(link);
+    BroadcastChat::Settings settings;
+    settings.callsign = normalized;
+    settings.locator = options.locator;
+    settings.software = "Ragtime CLI";
+    chat.setSettings(settings, 0);
+
+    int commandFd = connectTcp(options.host, options.commandPort);
+    if (commandFd < 0) return 1;
+    int kissFd = connectTcp(options.host, options.kissPort);
+    if (kissFd < 0)
+    {
+        close(commandFd);
+        return 1;
+    }
+
+    const uint64_t started = nowMs();
+    link.commandUp(started);
+    bool groupOpen = false;
+    const bool interactiveOnce = options.listenAfterOnce && options.once.has_value();
+    bool submitted = false;
+    bool initialOnceQueued = false;
+    bool onceFinished = false;
+    uint64_t onceId = 0;
+    bool failed = false;
+    std::string inputBuffer;
+    std::deque<std::string> inputLines;
+    bool stdinOpen = !options.once.has_value() || interactiveOnce;
+
+    if (!options.once) std::cerr << "Connecting to " << options.host << "; waiting for D2G group...\n";
+    while (!onceFinished)
+    {
+        const uint64_t now = nowMs();
+        link.tick(now);
+        chat.tick(now);
+
+        std::string commandOut = link.takeCommandOutput();
+        if (!commandOut.empty() && !sendAll(commandFd, commandOut))
+        {
+            std::cerr << "data2g-host command connection closed while writing\n";
+            failed = true;
+            break;
+        }
+        std::vector<uint8_t> kissOut = link.takeKissOutput();
+        if (!kissOut.empty() && !sendAll(kissFd, kissOut.data(), kissOut.size()))
+        {
+            std::cerr << "data2g-host KISS connection closed while writing\n";
+            failed = true;
+            break;
+        }
+
+        for (const HostLink::Event& event : link.takeEvents())
+        {
+            if (event.type == HostLink::Event::Type::GroupOpen)
+            {
+                groupOpen = true;
+                printSystem("Connected; D2G group open on KISS port " + std::to_string(event.number));
+            }
+            for (const ragtime::protocol::Record& record : chat.onEvent(event, now))
+            {
+                const auto* text = record.as<ragtime::protocol::Text>();
+                if (text != nullptr)
+                    printChatLine(record.header.callsign,
+                                  text->to.empty() ? text->text : "-> " + text->to + ": " + text->text,
+                                  record.header.time);
+            }
+            const Message* message = onceId != 0 ? chat.find(onceId) : nullptr;
+            if (message != nullptr && (message->state == Message::State::Sent || message->state == Message::State::NotSent))
+            {
+                printSystem("Message " + statusName(message->state));
+                if (message->state == Message::State::NotSent) failed = true;
+                onceFinished = options.once.has_value() && !options.listenAfterOnce;
+            }
+        }
+
+        if (groupOpen && !submitted)
+        {
+            std::string text;
+            if (options.once && !initialOnceQueued)
+            {
+                text = *options.once;
+                initialOnceQueued = true;
+                submitted = true;
+            }
+            else if (!inputLines.empty())
+            {
+                text = std::move(inputLines.front());
+                inputLines.pop_front();
+                submitted = true;
+            }
+            if (submitted)
+            {
+                std::vector<uint64_t> ids = chat.send(text, {}, now);
+                if (ids.empty())
+                {
+                    std::cerr << "Message was empty, too long, or could not be encoded\n";
+                    if (options.once) failed = true;
+                    submitted = false;
+                }
+                else
+                {
+                    onceId = ids.back();
+                    for (uint64_t id : ids)
+                    {
+                        const Message* queued = chat.find(id);
+                        if (queued != nullptr) printChatLine(normalized, queued->text, now / 1000);
+                    }
+                }
+            }
+        }
+
+        if (onceId != 0)
+        {
+            const Message* message = chat.find(onceId);
+            if (message != nullptr && (message->state == Message::State::Sent || message->state == Message::State::NotSent))
+            {
+                printSystem("Message " + statusName(message->state));
+                if (message->state == Message::State::NotSent) failed = true;
+                if (options.once && !options.listenAfterOnce)
+                    onceFinished = true;
+                else
+                {
+                    onceId = 0;
+                    submitted = false;
+                }
+            }
+        }
+
+        pollfd fds[3] = {{commandFd, POLLIN, 0}, {kissFd, POLLIN, 0}, {STDIN_FILENO, static_cast<short>(stdinOpen && groupOpen && !submitted ? POLLIN : 0), 0}};
+        int ready = poll(fds, 3, 100);
+        if (ready < 0 && errno != EINTR)
+        {
+            std::cerr << "poll failed: " << std::strerror(errno) << "\n";
+            failed = true;
+            break;
+        }
+        if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
+        {
+            std::cerr << "data2g-host command connection lost\n";
+            failed = true;
+            break;
+        }
+        if (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL))
+        {
+            std::cerr << "data2g-host KISS connection lost\n";
+            failed = true;
+            break;
+        }
+        if (fds[0].revents & POLLIN)
+        {
+            char bytes[4096];
+            ssize_t count = recv(commandFd, bytes, sizeof bytes, 0);
+            if (count <= 0)
+            {
+                std::cerr << "data2g-host command connection closed\n";
+                failed = true;
+                break;
+            }
+            link.commandBytes(bytes, static_cast<size_t>(count), nowMs());
+        }
+        if (fds[1].revents & POLLIN)
+        {
+            uint8_t bytes[4096];
+            ssize_t count = recv(kissFd, bytes, sizeof bytes, 0);
+            if (count <= 0)
+            {
+                std::cerr << "data2g-host KISS connection closed\n";
+                failed = true;
+                break;
+            }
+            link.kissBytes(bytes, static_cast<size_t>(count), nowMs());
+        }
+        if (fds[2].revents & POLLIN)
+        {
+            char bytes[1024];
+            ssize_t count = read(STDIN_FILENO, bytes, sizeof bytes);
+            if (count <= 0)
+            {
+                stdinOpen = false;
+                if (!onceId) onceFinished = true;
+            }
+            else
+            {
+                inputBuffer.append(bytes, static_cast<size_t>(count));
+                size_t newline = inputBuffer.find('\n');
+                while (newline != std::string::npos)
+                {
+                    std::string line = inputBuffer.substr(0, newline);
+                    if (!line.empty() && line.back() == '\r') line.pop_back();
+                    inputLines.push_back(std::move(line));
+                    inputBuffer.erase(0, newline + 1);
+                    newline = inputBuffer.find('\n');
+                }
+            }
+        }
+    }
+
+    link.commandDown(nowMs());
+    close(commandFd);
+    close(kissFd);
+    return failed ? 1 : 0;
+}

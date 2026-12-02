@@ -1,0 +1,39 @@
+# Ragrc
+
+Ragrc is a small terminal client for Data2G broadcast text chat. It connects to a running `data2g-host` using its command and KISS TCP ports, sends broadcast messages, and prints received chat in a compact IRC-inspired format. It reuses the Ragtime project's existing protocol and transport logic rather than reimplementing the wire format.
+
+## Build
+
+Requirements: CMake 3.16+, a C++17 compiler, Git, and Python 3 (for the loopback tests). CMake fetches the pinned Ragtime source revision to build the shared protocol/core library.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target ragrc -j
+ctest --test-dir build --output-on-failure
+```
+
+Install to a user-local prefix:
+
+```sh
+cmake --install build --prefix "$HOME/.local"
+```
+
+## Run
+
+Interactive chat:
+
+```sh
+ragrc --call N0CALL --host 127.0.0.1
+```
+
+Send once, then keep listening for replies:
+
+```sh
+ragrc --call N0CALL --once "CQ CQ de N0CALL" --listen
+```
+
+Options: `--host`, `--kiss-port` (default 8100), `--command-port` (default 8300), `--call` (required), `--locator`, `--once`, and `--listen`. The Data2G host must already be running. This initial client supports broadcast text only; it does not include file transfer, sessions, rig/audio controls, logs, or automatic reconnect.
+
+## Upstream core
+
+Ragrc reuses the Ragtime project's core library from the pinned upstream commit in `CMakeLists.txt`. Ragtime is distributed under the MIT license; its upstream license is included as `LICENSE`.
