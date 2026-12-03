@@ -278,6 +278,10 @@ class CliSmokeTest(unittest.TestCase):
             listener.settimeout(8)
         command_port = command_listener.getsockname()[1]
         kiss_port = kiss_listener.getsockname()[1]
+        udp_listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp_listener.bind(("127.0.0.1", 0))
+        udp_listener.setblocking(False)
+        logqso_port = udp_listener.getsockname()[1]
         failures = []
         connections = []
         outbound = bytearray()
@@ -358,7 +362,7 @@ class CliSmokeTest(unittest.TestCase):
         proc = subprocess.Popen(
             [binary, "--host", "127.0.0.1", "--kiss-port", str(kiss_port),
              "--command-port", str(command_port), "--call", "N0CALL", "--listen",
-             "--rig-port", "1"],
+             "--rig-port", "1", "--logqso-port", str(logqso_port)],
             stdin=slave_fd, stdout=slave_fd, stderr=subprocess.PIPE, close_fds=True,
             bufsize=0,
         )
@@ -430,6 +434,23 @@ class CliSmokeTest(unittest.TestCase):
             start = len(output)
             os.write(master_fd, b"\x1b[B")
             wait_new_output(start, "N0CALL - unknown>>")
+            start = len(output)
+            os.write(master_fd, b"/logqso\n")
+            wait_new_output(start, "Usage: /logqso <REMOTE_CALL>")
+            self.assertFalse(select.select([udp_listener], [], [], 0.05)[0], "empty /logqso unexpectedly sent a datagram")
+            start = len(output)
+            os.write(master_fd, b"/logqso AG7EW\n")
+            wait_new_output(start, "ADIF")
+            ready, _, _ = select.select([udp_listener], [], [], 2)
+            self.assertTrue(ready, "ragrc did not send a UDP log entry")
+            packet, address = udp_listener.recvfrom(4096)
+            self.assertEqual(address[0], "127.0.0.1")
+            record = packet.decode("ascii")
+            for field in ("<CALL:5>AG7EW", "<STATION_CALLSIGN:6>N0CALL", "<MODE:7>RAGTIME"):
+                self.assertIn(field, record, record)
+            self.assertRegex(record, r"<QSO_DATE:8>\d{8}")
+            self.assertRegex(record, r"<TIME_ON:6>\d{6}")
+            self.assertTrue(record.endswith("<EOR>\n"), repr(record))
             self.assertFalse(failures, failures)
         finally:
             stop.set()
@@ -444,6 +465,7 @@ class CliSmokeTest(unittest.TestCase):
             os.close(master_fd)
             for conn in connections:
                 conn.close()
+            udp_listener.close()
             command_listener.close()
             kiss_listener.close()
 

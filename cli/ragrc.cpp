@@ -16,6 +16,9 @@
 
 #include <netdb.h>
 #include <sys/socket.h>
+#include <sys/types.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -40,6 +43,7 @@ struct Options
     int commandPort = 8300;
     std::string rigHost = "127.0.0.1";
     int rigPort = 4532;
+    int logqsoPort = 2333;
     std::string call;
     std::string locator;
     std::optional<std::string> once;
@@ -49,11 +53,11 @@ struct Options
 void usage(std::ostream& out)
 {
     out << "Usage: ragrc --call CALL [--host HOST] [--kiss-port PORT] "
-           "[--command-port PORT] [--locator GRID] [--once MESSAGE] [--listen] [--rig-host HOST] [--rig-port PORT]\n"
+           "[--command-port PORT] [--locator GRID] [--once MESSAGE] [--listen] [--rig-host HOST] [--rig-port PORT] [--logqso-port PORT]\n"
            "Connect to data2g-host, send broadcast text, and print received chat.\n"
            "Without --once, type messages on stdin; Ctrl-D exits.\n"
            "With --listen, stay connected after --once and keep printing received chat.\n"
-           "Interactive command: /frequency <MHz|kHz|Hz> (default rigctld 127.0.0.1:4532).\n";
+           "Interactive commands: /frequency <MHz|kHz|Hz>; /logqso <REMOTE_CALL> sends an ADIF QSO via UDP to localhost (default port 2333).\n";
 }
 
 bool portValue(const char* text, int& out)
@@ -116,6 +120,14 @@ bool parse(int argc, char** argv, Options& options)
                 return false;
             }
         }
+        else if (arg == "--logqso-port")
+        {
+            if (!portValue(value, options.logqsoPort))
+            {
+                std::cerr << "Invalid logqso UDP port: " << value << "\n";
+                return false;
+            }
+        }
         else
         {
             std::cerr << "Unknown option: " << arg << "\n";
@@ -130,6 +142,52 @@ bool parse(int argc, char** argv, Options& options)
         return false;
     }
     return true;
+}
+
+int connectUdpLoopback(int port)
+{
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(static_cast<uint16_t>(port));
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0)
+    {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+std::string adifField(const std::string& name, const std::string& value)
+{
+    return "<" + name + ":" + std::to_string(value.size()) + ">" + value + " ";
+}
+
+std::optional<std::string> makeAdifQso(const std::string& remoteCall, const std::string& ownCall, std::time_t timestamp)
+{
+    const std::string call = ragtime::protocol::normalCallsign(remoteCall);
+    if (call.empty() || !std::all_of(call.begin(), call.end(), [](unsigned char ch) { return std::isalnum(ch) || ch == '/'; }))
+        return std::nullopt;
+    std::tm utc{};
+    if (gmtime_r(&timestamp, &utc) == nullptr) return std::nullopt;
+    std::ostringstream date;
+    date << std::put_time(&utc, "%Y%m%d");
+    std::ostringstream time;
+    time << std::put_time(&utc, "%H%M%S");
+    return adifField("CALL", call) + adifField("STATION_CALLSIGN", ownCall) +
+           adifField("QSO_DATE", date.str()) + adifField("TIME_ON", time.str()) +
+           adifField("MODE", "RAGTIME") + "<EOR>\n";
+}
+
+int sendUdpLoopback(int port, const std::string& payload)
+{
+    const int fd = connectUdpLoopback(port);
+    if (fd < 0) return -1;
+    const ssize_t sent = send(fd, payload.data(), payload.size(), MSG_NOSIGNAL);
+    close(fd);
+    return sent == static_cast<ssize_t>(payload.size()) ? 0 : -1;
 }
 
 int connectTcp(const std::string& host, int port)
@@ -756,7 +814,31 @@ int main(int argc, char** argv)
                     std::string line = inputBuffer.substr(0, newline);
                     if (!line.empty() && line.back() == '\r') line.pop_back();
                     const std::string historyEntry = line;
-                    if (line.rfind("/frequency", 0) == 0 &&
+                    if (line.rfind("/logqso", 0) == 0 &&
+                        (line.size() == 7 || line[7] == ' ' || line[7] == '\t'))
+                    {
+                        std::string remoteCall = line.substr(7);
+                        const size_t first = remoteCall.find_first_not_of(" \t");
+                        if (first == std::string::npos)
+                            printSystem("Usage: /logqso <REMOTE_CALL>");
+                        else
+                        {
+                            remoteCall.erase(0, first);
+                            if (remoteCall.find_first_of(" \t") != std::string::npos)
+                                printSystem("Usage: /logqso <REMOTE_CALL>");
+                            else if (const auto record = makeAdifQso(remoteCall, normalized, std::time(nullptr)))
+                            {
+                                if (sendUdpLoopback(options.logqsoPort, *record) == 0)
+                                    printSystem("ADIF QSO sent via UDP to 127.0.0.1:" + std::to_string(options.logqsoPort));
+                                else
+                                    printSystem("Could not send ADIF QSO via UDP to 127.0.0.1:" + std::to_string(options.logqsoPort));
+                            }
+                            else
+                                printSystem("Invalid remote callsign for /logqso");
+                        }
+                        inputLines.clear();
+                    }
+                    else if (line.rfind("/frequency", 0) == 0 &&
                         (line.size() == 10 || line[10] == ' ' || line[10] == '\t'))
                     {
                         const std::string argument = line.substr(10);
