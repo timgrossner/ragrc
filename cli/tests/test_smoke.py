@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Loopback smoke test for ragrc against a tiny Data2G host."""
 import os
+import pty
 import socket
 import subprocess
 import threading
@@ -28,6 +29,7 @@ class CliSmokeTest(unittest.TestCase):
         rig_port = rig_listener.getsockname()[1]
         transmitted = threading.Event()
         tuned = threading.Event()
+        readback_confirmed = threading.Event()
         failures = []
         connections = []
         reply = "hello from net"
@@ -109,6 +111,9 @@ class CliSmokeTest(unittest.TestCase):
                                 command = buffer[0] & 0x0F
                                 payload = bytes(buffer[1:])
                                 if command == 0x0C and len(payload) >= 2:
+                                    data = payload[2:]
+                                    if "outbound test".encode() in data:
+                                        transmitted.set()
                                     inner = (call_bytes("AG7EW") + (1).to_bytes(3, "big") +
                                              int(time.time()).to_bytes(4, "big") + bytes((0x0F,)) + reply.encode())
                                     record = bytes((0x10, len(inner))) + inner
@@ -154,8 +159,13 @@ class CliSmokeTest(unittest.TestCase):
                                 conn.sendall(f"{current_frequency}\n".encode())
                             elif command.startswith("F "):
                                 current_frequency = int(command.split()[1])
-                                conn.sendall(b"RPRT 0\n")
+                                conn.sendall(b"RPRT -5\n" if current_frequency == 7113500 else b"RPRT 0\n")
                                 tuned.set()
+                                break
+                            elif command == "f":
+                                conn.sendall(f"{current_frequency}\n".encode())
+                                if current_frequency == 7113500:
+                                    readback_confirmed.set()
                                 break
                         # Keep reading this rigctld connection until the CLI closes it.
                     conn.close()
@@ -229,6 +239,11 @@ class CliSmokeTest(unittest.TestCase):
                         break
                     output += chunk.decode(errors="replace")
             self.assertIn("F 7113500", rig_lines, "output=" + repr(output) + " rig=" + repr(rig_lines))
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and "f" not in rig_lines[rig_lines.index("F 7113500") + 1:]:
+                time.sleep(0.05)
+            self.assertIn("f", rig_lines[rig_lines.index("F 7113500") + 1:], "CLI did not verify its frequency readback: " + repr(rig_lines))
+            self.assertNotIn("refused the frequency change", output)
             self.assertIn("N0CALL - 7.1135>>", output, output)
             self.assertFalse(failures, failures)
         finally:
@@ -246,6 +261,191 @@ class CliSmokeTest(unittest.TestCase):
             command_listener.close()
             kiss_listener.close()
             rig_listener.close()
+
+    def test_up_down_recall_command_and_text_history(self):
+        import select
+        import time
+
+        binary = os.environ.get("RAGRC_BINARY", "ragrc")
+        if not os.path.isfile(binary):
+            binary = os.path.abspath(binary)
+        command_listener = socket.socket()
+        kiss_listener = socket.socket()
+        for listener in (command_listener, kiss_listener):
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            listener.settimeout(8)
+        command_port = command_listener.getsockname()[1]
+        kiss_port = kiss_listener.getsockname()[1]
+        failures = []
+        connections = []
+        outbound = bytearray()
+        stop = threading.Event()
+
+        def command_host():
+            try:
+                conn, _ = command_listener.accept()
+                connections.append(conn)
+                conn.settimeout(0.2)
+                buffer = b""
+                while not stop.is_set():
+                    try:
+                        chunk = conn.recv(4096)
+                    except socket.timeout:
+                        continue
+                    if not chunk:
+                        return
+                    buffer += chunk
+                    while b"\r" in buffer:
+                        line, buffer = buffer.split(b"\r", 1)
+                        command = line.decode("ascii", errors="replace")
+                        if command.startswith("BCAST OPEN "):
+                            response = b"BCAST PORT 2\r"
+                        elif command == "MODES":
+                            response = b"MODE qpsk-r1/3 1200 76 64 1.78 74.36\rOK\r"
+                        elif command == "TIMEOUT":
+                            response = b"TIMEOUT 300.0\r"
+                        elif command == "TXPOWER":
+                            response = b"TXPOWER 0.0\r"
+                        else:
+                            response = b"OK\r"
+                        conn.sendall(response)
+            except Exception as exc:
+                failures.append(exc)
+
+        def kiss_host():
+            try:
+                conn, _ = kiss_listener.accept()
+                connections.append(conn)
+                conn.settimeout(0.2)
+                buffer = bytearray()
+                in_frame = False
+                escaped = False
+                while not stop.is_set():
+                    try:
+                        chunk = conn.recv(4096)
+                    except socket.timeout:
+                        continue
+                    if not chunk:
+                        return
+                    for byte in chunk:
+                        outbound.append(byte)
+                        if byte == 0xC0:
+                            if in_frame and len(buffer) >= 3:
+                                command = buffer[0] & 0x0F
+                                payload = bytes(buffer[1:])
+                                if command == 0x0C and len(payload) >= 2:
+                                    conn.sendall(bytes((0xC0, buffer[0], payload[0], payload[1], 0xC0)))
+                            buffer.clear()
+                            in_frame = True
+                            escaped = False
+                        elif in_frame and escaped:
+                            escaped = False
+                            buffer.append(0xC0 if byte == 0xDC else 0xDB if byte == 0xDD else byte)
+                        elif in_frame and byte == 0xDB:
+                            escaped = True
+                        elif in_frame:
+                            buffer.append(byte)
+            except Exception as exc:
+                failures.append(exc)
+
+        workers = [threading.Thread(target=command_host, daemon=True),
+                   threading.Thread(target=kiss_host, daemon=True)]
+        for worker in workers:
+            worker.start()
+        master_fd, slave_fd = pty.openpty()
+        proc = subprocess.Popen(
+            [binary, "--host", "127.0.0.1", "--kiss-port", str(kiss_port),
+             "--command-port", str(command_port), "--call", "N0CALL", "--listen",
+             "--rig-port", "1"],
+            stdin=slave_fd, stdout=slave_fd, stderr=subprocess.PIPE, close_fds=True,
+            bufsize=0,
+        )
+        os.close(slave_fd)
+        output = ""
+
+        def wait_output(needle, timeout=5):
+            nonlocal output
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline and needle not in output:
+                ready, _, _ = select.select([master_fd], [], [], 0.2)
+                if ready:
+                    try:
+                        chunk = os.read(master_fd, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    output += chunk.decode(errors="replace")
+            self.assertIn(needle, output, f"{output}; process={proc.poll()}; stderr={proc.stderr.read().decode(errors='replace') if proc.poll() is not None and proc.stderr else ''}")
+
+        def wait_new_output(start, needle, timeout=5):
+            nonlocal output
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline and needle not in output[start:]:
+                ready, _, _ = select.select([master_fd], [], [], 0.2)
+                if ready:
+                    try:
+                        chunk = os.read(master_fd, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    output += chunk.decode(errors="replace")
+            self.assertIn(needle, output[start:], output)
+
+        try:
+            wait_output("N0CALL - unknown>>")
+            os.write(master_fd, b"/frequency presets\n")
+            wait_output("Ragtime frequency presets")
+            start = len(output)
+            os.write(master_fd, b"\x1b[A")
+            wait_new_output(start, "N0CALL - unknown>>/frequency presets")
+            start = len(output)
+            os.write(master_fd, b"\x1b[B")
+            wait_new_output(start, "N0CALL - unknown>>")
+            start = len(output)
+            os.write(master_fd, b"history-check")
+            wait_new_output(start, "N0CALL - unknown>>history-check")
+            start = len(output)
+            os.write(master_fd, b"\x1b[A")
+            wait_new_output(start, "N0CALL - unknown>>/frequency presets")
+            start = len(output)
+            os.write(master_fd, b"\x1b[B")
+            wait_new_output(start, "N0CALL - unknown>>history-check")
+            os.write(master_fd, b"\r")
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline and "*** Message Sent" not in output:
+                ready, _, _ = select.select([master_fd], [], [], 0.2)
+                if ready:
+                    chunk = os.read(master_fd, 4096)
+                    if not chunk:
+                        break
+                    output += chunk.decode(errors="replace")
+            self.assertIn("*** Message Sent", output, output)
+            start = len(output)
+            os.write(master_fd, b"\x1b[A")
+            wait_new_output(start, "N0CALL - unknown>>history-check")
+            start = len(output)
+            os.write(master_fd, b"\x1b[B")
+            wait_new_output(start, "N0CALL - unknown>>")
+            self.assertFalse(failures, failures)
+        finally:
+            stop.set()
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+            if proc.stderr:
+                proc.stderr.close()
+            os.close(master_fd)
+            for conn in connections:
+                conn.close()
+            command_listener.close()
+            kiss_listener.close()
 
     def test_broadcast_message_is_encoded_and_acknowledged(self):
         binary = os.environ.get("RAGRC_BINARY", "ragrc")

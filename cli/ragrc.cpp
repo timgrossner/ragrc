@@ -16,6 +16,7 @@
 
 #include <netdb.h>
 #include <sys/socket.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include "ragtime/broadcast/BroadcastChat.h"
@@ -210,6 +211,15 @@ bool setRigFrequency(int fd, uint64_t hz, std::string& error)
         if (!ok) error = "rigctld did not answer the frequency command";
         else if (answer != "RPRT 0")
         {
+            // Some rigctld backends report an error even though the rig accepted
+            // the tune. Trust a matching frequency readback, not the status alone.
+            const std::string readCommand = vfo ? "f currVFO\n" : "f\n";
+            std::string readback;
+            if (sendAll(fd, readCommand) && readRigLine(fd, readback))
+            {
+                const std::optional<uint64_t> actual = ragtime::radio::parseFrequency(readback + " Hz");
+                if (actual && *actual == hz) return true;
+            }
             error = "rigctld refused the frequency change: " + answer;
             ok = false;
         }
@@ -409,6 +419,10 @@ int main(int argc, char** argv)
         std::string prompt = frequencyKnown ? promptText(normalized, currentFrequencyHz) : normalized + " - unknown>>";
         std::cout << "\r" << prompt << std::flush;
     };
+    auto renderEditedLine = [&](const std::string& current) {
+        std::string prompt = frequencyKnown ? promptText(normalized, currentFrequencyHz) : normalized + " - unknown>>";
+        std::cout << "\r\033[K" << prompt << current << std::flush;
+    };
     auto setFrequency = [&](uint64_t hz, std::string& error) {
         int fd = connectTcp(options.rigHost, options.rigPort);
         if (fd < 0)
@@ -417,13 +431,30 @@ int main(int argc, char** argv)
             return false;
         }
         const bool ok = setRigFrequency(fd, hz, error);
-        close(fd);
         if (ok)
         {
+            close(fd);
             currentFrequencyHz = hz;
             frequencyKnown = true;
+            return true;
         }
-        return ok;
+        int readFd = connectTcp(options.rigHost, options.rigPort);
+        std::string readback;
+        const std::string readCommand = rigVfo ? "f currVFO\n" : "f\n";
+        const bool read = readFd >= 0 && sendAll(readFd, readCommand) && readRigLine(readFd, readback);
+        if (readFd >= 0) close(readFd);
+        if (read)
+        {
+            const std::optional<uint64_t> actual = ragtime::radio::parseFrequency(readback + " Hz");
+            if (actual && *actual == hz)
+            {
+                currentFrequencyHz = hz;
+                frequencyKnown = true;
+                error.clear();
+                return true;
+            }
+        }
+        return false;
     };
 
     const uint64_t started = nowMs();
@@ -438,7 +469,33 @@ int main(int argc, char** argv)
     bool promptVisible = false;
     std::string inputBuffer;
     std::deque<std::string> inputLines;
+    std::vector<std::string> inputHistory;
+    size_t historyPosition = 0;
+    std::string historyDraft;
+    bool historyBrowsing = false;
+    std::string escapeSequence;
     bool stdinOpen = !options.once.has_value() || interactiveOnce;
+    const bool interactiveTerminal = stdinOpen && isatty(STDIN_FILENO);
+    termios savedTerminal{};
+    bool terminalConfigured = false;
+    if (interactiveTerminal && tcgetattr(STDIN_FILENO, &savedTerminal) == 0)
+    {
+        termios raw = savedTerminal;
+        raw.c_lflag &= static_cast<tcflag_t>(~(ICANON | ECHO));
+        raw.c_iflag &= static_cast<tcflag_t>(~(ICRNL | IXON));
+        raw.c_cc[VMIN] = 1;
+        raw.c_cc[VTIME] = 0;
+        terminalConfigured = tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0;
+    }
+    struct TerminalRestore
+    {
+        termios* saved;
+        bool* configured;
+        ~TerminalRestore()
+        {
+            if (*configured) tcsetattr(STDIN_FILENO, TCSANOW, saved);
+        }
+    } terminalRestore{&savedTerminal, &terminalConfigured};
 
     if (!options.once) std::cerr << "Connecting to " << options.host << "; waiting for D2G group...\n";
     while (!onceFinished)
@@ -598,6 +655,11 @@ int main(int argc, char** argv)
             }
             link.kissBytes(bytes, static_cast<size_t>(count), nowMs());
         }
+        if (fds[2].revents & (POLLERR | POLLHUP | POLLNVAL))
+        {
+            stdinOpen = false;
+            if (!onceId) onceFinished = true;
+        }
         if (fds[2].revents & POLLIN)
         {
             char bytes[1024];
@@ -609,12 +671,91 @@ int main(int argc, char** argv)
             }
             else
             {
-                inputBuffer.append(bytes, static_cast<size_t>(count));
+                if (interactiveTerminal && terminalConfigured)
+                {
+                    for (ssize_t i = 0; i < count; ++i)
+                    {
+                        const unsigned char ch = static_cast<unsigned char>(bytes[i]);
+                        if (!escapeSequence.empty() || ch == 0x1b)
+                        {
+                            escapeSequence.push_back(static_cast<char>(ch));
+                            if (escapeSequence == "\x1b[A" || escapeSequence == "\x1b[B")
+                            {
+                                const size_t lastNewline = inputBuffer.find_last_of('\n');
+                                const size_t lineStart = lastNewline == std::string::npos ? 0 : lastNewline + 1;
+                                std::string& current = inputBuffer;
+                                const std::string currentLine = current.substr(lineStart);
+                                if (escapeSequence == "\x1b[A" && !inputHistory.empty() && historyPosition > 0)
+                                {
+                                    if (!historyBrowsing)
+                                    {
+                                        historyDraft = currentLine;
+                                        historyBrowsing = true;
+                                    }
+                                    --historyPosition;
+                                    const std::string recalled = inputHistory[historyPosition];
+                                    current.replace(lineStart, std::string::npos, recalled);
+                                    renderEditedLine(recalled);
+                                }
+                                else if (escapeSequence == "\x1b[B" && historyBrowsing)
+                                {
+                                    if (historyPosition + 1 < inputHistory.size())
+                                    {
+                                        ++historyPosition;
+                                        const std::string recalled = inputHistory[historyPosition];
+                                        current.replace(lineStart, std::string::npos, recalled);
+                                    }
+                                    else
+                                    {
+                                        historyPosition = inputHistory.size();
+                                        current.replace(lineStart, std::string::npos, historyDraft);
+                                        historyBrowsing = false;
+                                    }
+                                    renderEditedLine(current.substr(lineStart));
+                                }
+                                escapeSequence.clear();
+                            }
+                            else if (escapeSequence.size() >= 3 || (escapeSequence.size() == 1 && ch != 0x1b))
+                                escapeSequence.clear();
+                            continue;
+                        }
+                        if (ch == 0x7f || ch == 0x08)
+                        {
+                            const size_t lastNewline = inputBuffer.find_last_of('\n');
+                            if (!inputBuffer.empty() && (lastNewline == std::string::npos || lastNewline + 1 < inputBuffer.size()))
+                            {
+                                inputBuffer.pop_back();
+                                historyBrowsing = false;
+                                renderEditedLine(inputBuffer.substr(lastNewline == std::string::npos ? 0 : lastNewline + 1));
+                            }
+                            continue;
+                        }
+                        if (ch == '\r' || ch == '\n')
+                        {
+                            inputBuffer.push_back('\n');
+                            std::cout << "\r\n" << std::flush;
+                            promptVisible = false;
+                            historyBrowsing = false;
+                            continue;
+                        }
+                        if (ch >= 0x20 && ch != 0x7f)
+                        {
+                            inputBuffer.push_back(static_cast<char>(ch));
+                            historyBrowsing = false;
+                            renderEditedLine(inputBuffer.substr(inputBuffer.find_last_of('\n') == std::string::npos ? 0 : inputBuffer.find_last_of('\n') + 1));
+                        }
+                    }
+                }
+                else
+                {
+                    inputBuffer.append(bytes, static_cast<size_t>(count));
+                }
                 size_t newline = inputBuffer.find('\n');
                 while (newline != std::string::npos)
                 {
                     std::string line = inputBuffer.substr(0, newline);
                     if (!line.empty() && line.back() == '\r') line.pop_back();
+                    const std::string historyEntry = line;
                     if (line.rfind("/frequency", 0) == 0 &&
                         (line.size() == 10 || line[10] == ' ' || line[10] == '\t'))
                     {
@@ -644,6 +785,12 @@ int main(int argc, char** argv)
                         inputLines.clear();
                     }
                     else if (!line.empty()) inputLines.push_back(std::move(line));
+                    if (!historyEntry.empty() && (inputHistory.empty() || inputHistory.back() != historyEntry))
+                        inputHistory.push_back(historyEntry);
+                    if (inputHistory.size() > 200) inputHistory.erase(inputHistory.begin());
+                    historyPosition = inputHistory.size();
+                    historyBrowsing = false;
+                    historyDraft.clear();
                     inputBuffer.erase(0, newline + 1);
                     newline = inputBuffer.find('\n');
                     promptVisible = false;
