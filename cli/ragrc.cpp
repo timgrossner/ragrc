@@ -21,6 +21,8 @@
 #include "ragtime/link/Data2GLink.h"
 #include "ragtime/link/HostLink.h"
 #include "ragtime/protocol/Stream.h"
+#include "ragtime/radio/Bands.h"
+#include "ragtime/radio/HotFrequencies.h"
 
 namespace
 {
@@ -34,6 +36,8 @@ struct Options
     std::string host = "127.0.0.1";
     int kissPort = 8100;
     int commandPort = 8300;
+    std::string rigHost = "127.0.0.1";
+    int rigPort = 4532;
     std::string call;
     std::string locator;
     std::optional<std::string> once;
@@ -43,10 +47,11 @@ struct Options
 void usage(std::ostream& out)
 {
     out << "Usage: ragrc --call CALL [--host HOST] [--kiss-port PORT] "
-           "[--command-port PORT] [--locator GRID] [--once MESSAGE] [--listen]\n"
+           "[--command-port PORT] [--locator GRID] [--once MESSAGE] [--listen] [--rig-host HOST] [--rig-port PORT]\n"
            "Connect to data2g-host, send broadcast text, and print received chat.\n"
            "Without --once, type messages on stdin; Ctrl-D exits.\n"
-           "With --listen, stay connected after --once and keep printing received chat.\n";
+           "With --listen, stay connected after --once and keep printing received chat.\n"
+           "Interactive command: /frequency <MHz|kHz|Hz> (default rigctld 127.0.0.1:4532).\n";
 }
 
 bool portValue(const char* text, int& out)
@@ -84,6 +89,7 @@ bool parse(int argc, char** argv, Options& options)
         else if (arg == "--call") options.call = value;
         else if (arg == "--locator") options.locator = value;
         else if (arg == "--once") options.once = value;
+        else if (arg == "--rig-host") options.rigHost = value;
         else if (arg == "--kiss-port")
         {
             if (!portValue(value, options.kissPort))
@@ -97,6 +103,14 @@ bool parse(int argc, char** argv, Options& options)
             if (!portValue(value, options.commandPort))
             {
                 std::cerr << "Invalid command port: " << value << "\n";
+                return false;
+            }
+        }
+        else if (arg == "--rig-port")
+        {
+            if (!portValue(value, options.rigPort))
+            {
+                std::cerr << "Invalid rigctld port: " << value << "\n";
                 return false;
             }
         }
@@ -159,6 +173,69 @@ bool sendAll(int fd, const uint8_t* bytes, size_t length)
 bool sendAll(int fd, const std::string& text)
 {
     return sendAll(fd, reinterpret_cast<const uint8_t*>(text.data()), text.size());
+}
+
+bool readRigLine(int fd, std::string& line)
+{
+    line.clear();
+    while (line.size() < 256)
+    {
+        pollfd ready{fd, POLLIN, 0};
+        int result = poll(&ready, 1, 3000);
+        if (result <= 0 || !(ready.revents & POLLIN)) return false;
+        char byte = 0;
+        ssize_t count = recv(fd, &byte, 1, 0);
+        if (count != 1) return false;
+        if (byte == '\n')
+        {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            return true;
+        }
+        line += byte;
+    }
+    return false;
+}
+
+bool tuneRig(const std::string& host, int port, uint64_t hz, std::string& error)
+{
+    int fd = connectTcp(host, port);
+    if (fd < 0)
+    {
+        error = "Cannot connect to rigctld at " + host + ":" + std::to_string(port);
+        return false;
+    }
+    std::string answer;
+    bool ok = sendAll(fd, "\\chk_vfo\n") && readRigLine(fd, answer);
+    const bool vfo = answer == "1" || answer == "CHKVFO 1";
+    if (!ok)
+        error = "rigctld did not answer the VFO check";
+    else
+    {
+        const std::string command = "F " + std::string(vfo ? "currVFO " : "") + std::to_string(hz) + "\n";
+        ok = sendAll(fd, command) && readRigLine(fd, answer);
+        if (!ok) error = "rigctld did not answer the frequency command";
+        else if (answer != "RPRT 0")
+        {
+            error = "rigctld refused the frequency change: " + answer;
+            ok = false;
+        }
+    }
+    close(fd);
+    return ok;
+}
+
+std::optional<uint64_t> parseCommandFrequency(const std::string& text)
+{
+    std::optional<uint64_t> hz = ragtime::radio::parseFrequency(text);
+    if (hz) return hz;
+    // Also accept radio-style grouping such as 14.100.00.
+    size_t first = text.find('.');
+    if (first == std::string::npos) return std::nullopt;
+    size_t second = text.find('.', first + 1);
+    if (second == std::string::npos || text.find('.', second + 1) != std::string::npos) return std::nullopt;
+    std::string grouped = text;
+    grouped.erase(second, 1);
+    return ragtime::radio::parseFrequency(grouped);
 }
 
 std::string statusName(Message::State state)
@@ -298,7 +375,7 @@ int main(int argc, char** argv)
             const Message* message = onceId != 0 ? chat.find(onceId) : nullptr;
             if (message != nullptr && (message->state == Message::State::Sent || message->state == Message::State::NotSent))
             {
-                printSystem("Message " + statusName(message->state));
+                printSystem(message->state == Message::State::Sent ? "Sending Message" : "Message " + statusName(message->state));
                 if (message->state == Message::State::NotSent) failed = true;
                 onceFinished = options.once.has_value() && !options.listenAfterOnce;
             }
@@ -418,7 +495,24 @@ int main(int argc, char** argv)
                 {
                     std::string line = inputBuffer.substr(0, newline);
                     if (!line.empty() && line.back() == '\r') line.pop_back();
-                    inputLines.push_back(std::move(line));
+                    if (line.rfind("/frequency", 0) == 0 &&
+                        (line.size() == 10 || line[10] == ' ' || line[10] == '\t'))
+                    {
+                        std::optional<uint64_t> hz = parseCommandFrequency(line.substr(10));
+                        if (!hz)
+                            printSystem("Usage: /frequency <MHz|kHz|Hz> (example: /frequency 14.100)");
+                        else if (link.ptt())
+                            printSystem("Cannot tune while transmitting; try again after the burst");
+                        else
+                        {
+                            std::string error;
+                            if (tuneRig(options.rigHost, options.rigPort, *hz, error))
+                                printSystem("Frequency set to " + ragtime::radio::formatMHz(*hz));
+                            else
+                                printSystem(error);
+                        }
+                    }
+                    else if (!line.empty()) inputLines.push_back(std::move(line));
                     inputBuffer.erase(0, newline + 1);
                     newline = inputBuffer.find('\n');
                 }

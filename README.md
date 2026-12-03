@@ -32,7 +32,7 @@ Send once, then keep listening for replies:
 ragrc --call N0CALL --once "CQ CQ de N0CALL" --listen
 ```
 
-Options: `--host`, `--kiss-port` (default 8100), `--command-port` (default 8300), `--call` (required), `--locator`, `--once`, and `--listen`. The Data2G host must already be running. This initial client supports broadcast text only; it does not include file transfer, sessions, rig/audio controls, logs, or automatic reconnect.
+Options: `--host`, `--kiss-port` (default 8100), `--command-port` (default 8300), `--call` (required), `--locator`, `--once`, and `--listen`. The Data2G host must already be running. `--rig-host` and `--rig-port` select the `rigctld` connection for tuning (defaults `127.0.0.1:4532`). In interactive mode, `/frequency 14.100` tunes to 14.100 MHz; `kHz` and `Hz` suffixes are also accepted, as is grouped radio-display notation such as `/frequency 14.100.00` (14.10000 MHz). Tuning is refused while the host reports PTT keyed. This client supports broadcast text and frequency tuning; it does not include file transfer, sessions, audio controls, logs, or automatic reconnect.
 
 ## Upstream core
 

@@ -17,17 +17,21 @@ class CliSmokeTest(unittest.TestCase):
             binary = os.path.abspath(binary)
         command_listener = socket.socket()
         kiss_listener = socket.socket()
-        for listener in (command_listener, kiss_listener):
+        rig_listener = socket.socket()
+        for listener in (command_listener, kiss_listener, rig_listener):
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             listener.bind(("127.0.0.1", 0))
             listener.listen(1)
             listener.settimeout(8)
         command_port = command_listener.getsockname()[1]
         kiss_port = kiss_listener.getsockname()[1]
+        rig_port = rig_listener.getsockname()[1]
         transmitted = threading.Event()
+        tuned = threading.Event()
         failures = []
         connections = []
         reply = "hello from net"
+        rig_lines = []
 
         def call_bytes(call):
             codes = [ord(c) - ord("A") + 1 if "A" <= c <= "Z" else ord(c) - ord("0") + 27
@@ -124,14 +128,43 @@ class CliSmokeTest(unittest.TestCase):
             except Exception as exc:
                 failures.append(exc)
 
+        def rig_host():
+            try:
+                conn, _ = rig_listener.accept()
+                connections.append(conn)
+                conn.settimeout(0.2)
+                buffer = b""
+                while not tuned.is_set():
+                    try:
+                        chunk = conn.recv(4096)
+                    except socket.timeout:
+                        continue
+                    if not chunk:
+                        return
+                    buffer += chunk
+                    while b"\n" in buffer:
+                        line, buffer = buffer.split(b"\n", 1)
+                        command = line.decode("ascii", errors="replace")
+                        rig_lines.append(command)
+                        if command == "\\chk_vfo":
+                            conn.sendall(b"0\n")
+                        elif command == "f":
+                            conn.sendall(b"7110000\n")
+                        elif command.startswith("F "):
+                            tuned.set()
+                            conn.sendall(b"RPRT 0\n")
+            except Exception as exc:
+                failures.append(exc)
+
         workers = [threading.Thread(target=command_host, daemon=True),
-                   threading.Thread(target=kiss_host, daemon=True)]
+                   threading.Thread(target=kiss_host, daemon=True),
+                   threading.Thread(target=rig_host, daemon=True)]
         for worker in workers:
             worker.start()
         proc = subprocess.Popen(
             [binary, "--host", "127.0.0.1", "--kiss-port", str(kiss_port),
              "--command-port", str(command_port), "--call", "N0CALL", "--listen",
-             "--once", "outbound test"],
+             "--once", "outbound test", "--rig-host", "127.0.0.1", "--rig-port", str(rig_port)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             bufsize=0,
         )
@@ -148,6 +181,19 @@ class CliSmokeTest(unittest.TestCase):
             self.assertTrue(transmitted.is_set(), "CLI did not transmit its initial message: " + output)
             self.assertIn(reply, output, output + proc.stderr.read() if proc.poll() is not None else output)
             self.assertIsNone(proc.poll(), "listen mode exited after sending")
+            proc.stdin.write(b"/frequency 14.100.00\n")
+            proc.stdin.flush()
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline and not tuned.is_set():
+                ready, _, _ = select.select([proc.stdout], [], [], 0.2)
+                if ready:
+                    chunk = os.read(proc.stdout.fileno(), 4096)
+                    if not chunk:
+                        break
+                    output += chunk.decode(errors="replace")
+            self.assertTrue(tuned.is_set(), "CLI did not tune the simulated rig: " + repr(rig_lines))
+            self.assertIn("F 14100000", rig_lines, repr(rig_lines))
+            self.assertIn("14.100", output, output)
             self.assertFalse(failures, failures)
         finally:
             proc.terminate()
@@ -163,6 +209,7 @@ class CliSmokeTest(unittest.TestCase):
                 conn.close()
             command_listener.close()
             kiss_listener.close()
+            rig_listener.close()
 
     def test_broadcast_message_is_encoded_and_acknowledged(self):
         binary = os.environ.get("RAGRC_BINARY", "ragrc")

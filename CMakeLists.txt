@@ -19,7 +19,7 @@ set(RAGTIME_BUILD_IMAGE_LIBS OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
     ragtime_upstream
     GIT_REPOSITORY https://github.com/baitisj/ragtime.git
-    GIT_TAG 8e33a5c45f497cf97f72bac3278e88fc91e3c6af
+    GIT_TAG ef6cd5fe49533410a04e334092207b9cc31ef977
     GIT_SHALLOW FALSE
 )
 FetchContent_MakeAvailable(ragtime_upstream)
