@@ -175,13 +175,13 @@ bool sendAll(int fd, const std::string& text)
     return sendAll(fd, reinterpret_cast<const uint8_t*>(text.data()), text.size());
 }
 
-bool readRigLine(int fd, std::string& line)
+bool readRigLine(int fd, std::string& line, int timeoutMs = 3000)
 {
     line.clear();
     while (line.size() < 256)
     {
         pollfd ready{fd, POLLIN, 0};
-        int result = poll(&ready, 1, 3000);
+        int result = poll(&ready, 1, timeoutMs);
         if (result <= 0 || !(ready.revents & POLLIN)) return false;
         char byte = 0;
         ssize_t count = recv(fd, &byte, 1, 0);
@@ -196,19 +196,12 @@ bool readRigLine(int fd, std::string& line)
     return false;
 }
 
-bool tuneRig(const std::string& host, int port, uint64_t hz, std::string& error)
+bool setRigFrequency(int fd, uint64_t hz, std::string& error)
 {
-    int fd = connectTcp(host, port);
-    if (fd < 0)
-    {
-        error = "Cannot connect to rigctld at " + host + ":" + std::to_string(port);
-        return false;
-    }
     std::string answer;
     bool ok = sendAll(fd, "\\chk_vfo\n") && readRigLine(fd, answer);
     const bool vfo = answer == "1" || answer == "CHKVFO 1";
-    if (!ok)
-        error = "rigctld did not answer the VFO check";
+    if (!ok) error = "rigctld did not answer the VFO check";
     else
     {
         const std::string command = "F " + std::string(vfo ? "currVFO " : "") + std::to_string(hz) + "\n";
@@ -220,7 +213,6 @@ bool tuneRig(const std::string& host, int port, uint64_t hz, std::string& error)
             ok = false;
         }
     }
-    close(fd);
     return ok;
 }
 
@@ -292,6 +284,15 @@ uint64_t nowMs()
                                      .count());
 }
 
+std::string promptText(const std::string& callsign, uint64_t frequencyHz)
+{
+    std::string frequency = ragtime::radio::formatMHz(frequencyHz);
+    constexpr const char* suffix = " MHz";
+    if (frequency.size() >= 4 && frequency.compare(frequency.size() - 4, 4, suffix) == 0)
+        frequency.erase(frequency.size() - 4);
+    return callsign + "-" + frequency + ": ";
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -321,6 +322,50 @@ int main(int argc, char** argv)
         close(commandFd);
         return 1;
     }
+    int rigFd = connectTcp(options.rigHost, options.rigPort);
+    std::string vfoReply;
+    bool rigVfo = false;
+    bool frequencyKnown = false;
+    uint64_t currentFrequencyHz = 0;
+    if (rigFd >= 0)
+    {
+        if (sendAll(rigFd, "\\chk_vfo\n") && readRigLine(rigFd, vfoReply))
+        {
+            rigVfo = vfoReply == "1" || vfoReply == "CHKVFO 1";
+            std::string frequencyReply;
+            const std::string readCommand = rigVfo ? "f currVFO\n" : "f\n";
+            if (sendAll(rigFd, readCommand) && readRigLine(rigFd, frequencyReply))
+            {
+                std::optional<uint64_t> frequency = ragtime::radio::parseFrequency(frequencyReply + " Hz");
+                if (frequency)
+                {
+                    currentFrequencyHz = *frequency;
+                    frequencyKnown = true;
+                }
+            }
+        }
+        close(rigFd);
+    }
+    auto renderPrompt = [&]() {
+        std::string prompt = frequencyKnown ? promptText(normalized, currentFrequencyHz) : normalized + "-unknown: ";
+        std::cout << "\r" << prompt << std::flush;
+    };
+    auto setFrequency = [&](uint64_t hz, std::string& error) {
+        int fd = connectTcp(options.rigHost, options.rigPort);
+        if (fd < 0)
+        {
+            error = "Cannot connect to rigctld at " + options.rigHost + ":" + std::to_string(options.rigPort);
+            return false;
+        }
+        const bool ok = setRigFrequency(fd, hz, error);
+        close(fd);
+        if (ok)
+        {
+            currentFrequencyHz = hz;
+            frequencyKnown = true;
+        }
+        return ok;
+    };
 
     const uint64_t started = nowMs();
     link.commandUp(started);
@@ -331,6 +376,7 @@ int main(int argc, char** argv)
     bool onceFinished = false;
     uint64_t onceId = 0;
     bool failed = false;
+    bool promptVisible = false;
     std::string inputBuffer;
     std::deque<std::string> inputLines;
     bool stdinOpen = !options.once.has_value() || interactiveOnce;
@@ -349,6 +395,11 @@ int main(int argc, char** argv)
             failed = true;
             break;
         }
+        if (stdinOpen && groupOpen && !submitted && !promptVisible && inputLines.empty())
+        {
+            renderPrompt();
+            promptVisible = true;
+        }
         std::vector<uint8_t> kissOut = link.takeKissOutput();
         if (!kissOut.empty() && !sendAll(kissFd, kissOut.data(), kissOut.size()))
         {
@@ -363,14 +414,19 @@ int main(int argc, char** argv)
             {
                 groupOpen = true;
                 printSystem("Connected; D2G group open on KISS port " + std::to_string(event.number));
+                promptVisible = false;
             }
             for (const ragtime::protocol::Record& record : chat.onEvent(event, now))
             {
                 const auto* text = record.as<ragtime::protocol::Text>();
                 if (text != nullptr)
+                {
+                    if (promptVisible) std::cout << "\r\033[K" << std::flush;
                     printChatLine(record.header.callsign,
                                   text->to.empty() ? text->text : "-> " + text->to + ": " + text->text,
                                   record.header.time);
+                    promptVisible = false;
+                }
             }
             const Message* message = onceId != 0 ? chat.find(onceId) : nullptr;
             if (message != nullptr && (message->state == Message::State::Sent || message->state == Message::State::NotSent))
@@ -381,6 +437,11 @@ int main(int argc, char** argv)
             }
         }
 
+        if (stdinOpen && groupOpen && !submitted && !promptVisible && inputLines.empty())
+        {
+            renderPrompt();
+            promptVisible = true;
+        }
         if (groupOpen && !submitted)
         {
             std::string text;
@@ -506,7 +567,7 @@ int main(int argc, char** argv)
                         else
                         {
                             std::string error;
-                            if (tuneRig(options.rigHost, options.rigPort, *hz, error))
+                            if (setFrequency(*hz, error))
                                 printSystem("Frequency set to " + ragtime::radio::formatMHz(*hz));
                             else
                                 printSystem(error);
@@ -515,6 +576,12 @@ int main(int argc, char** argv)
                     else if (!line.empty()) inputLines.push_back(std::move(line));
                     inputBuffer.erase(0, newline + 1);
                     newline = inputBuffer.find('\n');
+                    promptVisible = false;
+                    if (stdinOpen && groupOpen && !submitted && inputLines.empty())
+                    {
+                        renderPrompt();
+                        promptVisible = true;
+                    }
                 }
             }
         }

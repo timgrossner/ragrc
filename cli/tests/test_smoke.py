@@ -130,29 +130,34 @@ class CliSmokeTest(unittest.TestCase):
 
         def rig_host():
             try:
-                conn, _ = rig_listener.accept()
-                connections.append(conn)
-                conn.settimeout(0.2)
-                buffer = b""
+                current_frequency = 7110000
                 while not tuned.is_set():
-                    try:
-                        chunk = conn.recv(4096)
-                    except socket.timeout:
-                        continue
-                    if not chunk:
-                        return
-                    buffer += chunk
-                    while b"\n" in buffer:
-                        line, buffer = buffer.split(b"\n", 1)
-                        command = line.decode("ascii", errors="replace")
-                        rig_lines.append(command)
-                        if command == "\\chk_vfo":
-                            conn.sendall(b"0\n")
-                        elif command == "f":
-                            conn.sendall(b"7110000\n")
-                        elif command.startswith("F "):
-                            tuned.set()
-                            conn.sendall(b"RPRT 0\n")
+                    conn, _ = rig_listener.accept()
+                    connections.append(conn)
+                    conn.settimeout(0.2)
+                    buffer = b""
+                    while not tuned.is_set():
+                        try:
+                            chunk = conn.recv(4096)
+                        except socket.timeout:
+                            continue
+                        if not chunk:
+                            break
+                        buffer += chunk
+                        while b"\n" in buffer:
+                            line, buffer = buffer.split(b"\n", 1)
+                            command = line.decode("ascii", errors="replace")
+                            rig_lines.append(command)
+                            if command == "\\chk_vfo":
+                                conn.sendall(b"0\n")
+                            elif command == "f":
+                                conn.sendall(f"{current_frequency}\n".encode())
+                            elif command.startswith("F "):
+                                current_frequency = int(command.split()[1])
+                                conn.sendall(b"RPRT 0\n")
+                                tuned.set()
+                                break
+                    conn.close()
             except Exception as exc:
                 failures.append(exc)
 
@@ -181,10 +186,11 @@ class CliSmokeTest(unittest.TestCase):
             self.assertTrue(transmitted.is_set(), "CLI did not transmit its initial message: " + output)
             self.assertIn(reply, output, output + proc.stderr.read() if proc.poll() is not None else output)
             self.assertIsNone(proc.poll(), "listen mode exited after sending")
+            self.assertIn("N0CALL-7.110: ", output, output)
             proc.stdin.write(b"/frequency 14.100.00\n")
             proc.stdin.flush()
             deadline = time.monotonic() + 8
-            while time.monotonic() < deadline and not tuned.is_set():
+            while time.monotonic() < deadline and "N0CALL-14.100: " not in output:
                 ready, _, _ = select.select([proc.stdout], [], [], 0.2)
                 if ready:
                     chunk = os.read(proc.stdout.fileno(), 4096)
@@ -194,6 +200,7 @@ class CliSmokeTest(unittest.TestCase):
             self.assertTrue(tuned.is_set(), "CLI did not tune the simulated rig: " + repr(rig_lines))
             self.assertIn("F 14100000", rig_lines, repr(rig_lines))
             self.assertIn("14.100", output, output)
+            self.assertIn("N0CALL-14.100: ", output, output)
             self.assertFalse(failures, failures)
         finally:
             proc.terminate()
