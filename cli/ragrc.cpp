@@ -620,7 +620,7 @@ int main(int argc, char** argv)
                     {
                         const std::string argument = line.substr(10);
                         std::optional<uint64_t> hz;
-                        if (argument == " presets" || argument == " list")
+                        if (argument.empty() || argument == " presets" || argument == " list")
                         {
                             printSystem(frequencyPresetList());
                         }

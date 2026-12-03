@@ -206,7 +206,7 @@ class CliSmokeTest(unittest.TestCase):
             while time.monotonic() < deadline and "F 14100000" not in rig_lines:
                 time.sleep(0.05)
             self.assertIn("F 14100000", rig_lines, repr(rig_lines))
-            proc.stdin.write(b"/frequency presets\n")
+            proc.stdin.write(b"/frequency\n")
             proc.stdin.flush()
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline and "40m-2  7.1135 MHz" not in output:
