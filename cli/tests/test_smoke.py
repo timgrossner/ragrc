@@ -185,12 +185,12 @@ class CliSmokeTest(unittest.TestCase):
                     output += chunk.decode(errors="replace")
             self.assertTrue(transmitted.is_set(), "CLI did not transmit its initial message: " + output)
             self.assertIn(reply, output, output + proc.stderr.read() if proc.poll() is not None else output)
+            self.assertIn("N0CALL - 7.110>>", output, output)
             self.assertIsNone(proc.poll(), "listen mode exited after sending")
-            self.assertIn("N0CALL-7.110: ", output, output)
             proc.stdin.write(b"/frequency 14.100.00\n")
             proc.stdin.flush()
             deadline = time.monotonic() + 8
-            while time.monotonic() < deadline and "N0CALL-14.100: " not in output:
+            while time.monotonic() < deadline and "N0CALL - 14.100>>" not in output:
                 ready, _, _ = select.select([proc.stdout], [], [], 0.2)
                 if ready:
                     chunk = os.read(proc.stdout.fileno(), 4096)
@@ -200,7 +200,7 @@ class CliSmokeTest(unittest.TestCase):
             self.assertTrue(tuned.is_set(), "CLI did not tune the simulated rig: " + repr(rig_lines))
             self.assertIn("F 14100000", rig_lines, repr(rig_lines))
             self.assertIn("14.100", output, output)
-            self.assertIn("N0CALL-14.100: ", output, output)
+            self.assertIn("N0CALL - 14.100>>", output, output)
             self.assertFalse(failures, failures)
         finally:
             proc.terminate()

@@ -290,7 +290,7 @@ std::string promptText(const std::string& callsign, uint64_t frequencyHz)
     constexpr const char* suffix = " MHz";
     if (frequency.size() >= 4 && frequency.compare(frequency.size() - 4, 4, suffix) == 0)
         frequency.erase(frequency.size() - 4);
-    return callsign + "-" + frequency + ": ";
+    return callsign + " - " + frequency + ">>";
 }
 
 } // namespace
@@ -347,7 +347,7 @@ int main(int argc, char** argv)
         close(rigFd);
     }
     auto renderPrompt = [&]() {
-        std::string prompt = frequencyKnown ? promptText(normalized, currentFrequencyHz) : normalized + "-unknown: ";
+        std::string prompt = frequencyKnown ? promptText(normalized, currentFrequencyHz) : normalized + " - unknown>>";
         std::cout << "\r" << prompt << std::flush;
     };
     auto setFrequency = [&](uint64_t hz, std::string& error) {
