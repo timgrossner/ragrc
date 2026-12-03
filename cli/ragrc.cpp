@@ -2,6 +2,7 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <cctype>
 #include <cstring>
 #include <deque>
 #include <iomanip>
@@ -228,6 +229,64 @@ std::optional<uint64_t> parseCommandFrequency(const std::string& text)
     std::string grouped = text;
     grouped.erase(second, 1);
     return ragtime::radio::parseFrequency(grouped);
+}
+
+std::optional<uint64_t> frequencyPreset(const std::string& name)
+{
+    struct Preset
+    {
+        const char* name;
+        uint64_t hz;
+    };
+    static const Preset presets[] = {
+        {"80m", 3583000},
+        {"40m-1", 7090000}, {"40m-2", 7113500},
+        {"30m", 10146000},
+        {"20m-1", 14089000}, {"20m-2", 14129500},
+        {"17m", 18091000},
+        {"15m-1", 21085000}, {"15m-2", 21119500}, {"15m-3", 21175500},
+        {"12m", 24903000},
+        {"10m", 28100000},
+        {"60m-chan1", 5330500}, {"60m-chan2", 5346500},
+        {"60m-chan3", 5371500}, {"60m-chan4", 5403500},
+        {"60m-segment", 5359000},
+    };
+    std::string key = name;
+    const auto first = key.find_first_not_of(" \t\r\n");
+    const auto last = key.find_last_not_of(" \t\r\n");
+    if (first == std::string::npos) return std::nullopt;
+    key = key.substr(first, last - first + 1);
+    for (char& c : key) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    for (const Preset& preset : presets)
+        if (key == preset.name) return preset.hz;
+    return std::nullopt;
+}
+
+std::string frequencyPresetList()
+{
+    struct Preset
+    {
+        const char* name;
+        uint64_t hz;
+    };
+    static const Preset presets[] = {
+        {"80m", 3583000},
+        {"40m-1", 7090000}, {"40m-2", 7113500},
+        {"30m", 10146000},
+        {"20m-1", 14089000}, {"20m-2", 14129500},
+        {"17m", 18091000},
+        {"15m-1", 21085000}, {"15m-2", 21119500}, {"15m-3", 21175500},
+        {"12m", 24903000},
+        {"10m", 28100000},
+        {"60m-chan1", 5330500}, {"60m-chan2", 5346500},
+        {"60m-chan3", 5371500}, {"60m-chan4", 5403500},
+        {"60m-segment", 5359000},
+    };
+    std::ostringstream out;
+    out << "Ragtime frequency presets (US dial MHz; listen first):";
+    for (const Preset& preset : presets)
+        out << "\n  " << preset.name << "  " << ragtime::radio::formatMHz(preset.hz);
+    return out.str();
 }
 
 std::string statusName(Message::State state)
@@ -559,19 +618,30 @@ int main(int argc, char** argv)
                     if (line.rfind("/frequency", 0) == 0 &&
                         (line.size() == 10 || line[10] == ' ' || line[10] == '\t'))
                     {
-                        std::optional<uint64_t> hz = parseCommandFrequency(line.substr(10));
-                        if (!hz)
-                            printSystem("Usage: /frequency <MHz|kHz|Hz> (example: /frequency 14.100)");
-                        else if (link.ptt())
-                            printSystem("Cannot tune while transmitting; try again after the burst");
+                        const std::string argument = line.substr(10);
+                        std::optional<uint64_t> hz;
+                        if (argument == " presets" || argument == " list")
+                        {
+                            printSystem(frequencyPresetList());
+                        }
                         else
                         {
-                            std::string error;
-                            if (setFrequency(*hz, error))
-                                printSystem("Frequency set to " + ragtime::radio::formatMHz(*hz));
+                            hz = parseCommandFrequency(argument);
+                            if (!hz) hz = frequencyPreset(argument);
+                            if (!hz)
+                                printSystem("Usage: /frequency <MHz|kHz|Hz|preset>; use /frequency presets to list Ragtime presets");
+                            else if (link.ptt())
+                                printSystem("Cannot tune while transmitting; try again after the burst");
                             else
-                                printSystem(error);
+                            {
+                                std::string error;
+                                if (setFrequency(*hz, error))
+                                    printSystem("Frequency set to " + ragtime::radio::formatMHz(*hz));
+                                else
+                                    printSystem(error);
+                            }
                         }
+                        inputLines.clear();
                     }
                     else if (!line.empty()) inputLines.push_back(std::move(line));
                     inputBuffer.erase(0, newline + 1);

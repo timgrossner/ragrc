@@ -131,12 +131,12 @@ class CliSmokeTest(unittest.TestCase):
         def rig_host():
             try:
                 current_frequency = 7110000
-                while not tuned.is_set():
+                while True:
                     conn, _ = rig_listener.accept()
                     connections.append(conn)
                     conn.settimeout(0.2)
                     buffer = b""
-                    while not tuned.is_set():
+                    while True:
                         try:
                             chunk = conn.recv(4096)
                         except socket.timeout:
@@ -157,6 +157,7 @@ class CliSmokeTest(unittest.TestCase):
                                 conn.sendall(b"RPRT 0\n")
                                 tuned.set()
                                 break
+                        # Keep reading this rigctld connection until the CLI closes it.
                     conn.close()
             except Exception as exc:
                 failures.append(exc)
@@ -201,6 +202,34 @@ class CliSmokeTest(unittest.TestCase):
             self.assertIn("F 14100000", rig_lines, repr(rig_lines))
             self.assertIn("14.100", output, output)
             self.assertIn("N0CALL - 14.100>>", output, output)
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline and "F 14100000" not in rig_lines:
+                time.sleep(0.05)
+            self.assertIn("F 14100000", rig_lines, repr(rig_lines))
+            proc.stdin.write(b"/frequency presets\n")
+            proc.stdin.flush()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and "40m-2  7.1135 MHz" not in output:
+                ready, _, _ = select.select([proc.stdout], [], [], 0.2)
+                if ready:
+                    chunk = os.read(proc.stdout.fileno(), 4096)
+                    if not chunk:
+                        break
+                    output += chunk.decode(errors="replace")
+            self.assertIn("Ragtime frequency presets", output, output)
+            self.assertIn("40m-2  7.1135 MHz", output, output)
+            proc.stdin.write(b"/frequency 40m-2\n")
+            proc.stdin.flush()
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline and "N0CALL - 7.1135>>" not in output:
+                ready, _, _ = select.select([proc.stdout], [], [], 0.2)
+                if ready:
+                    chunk = os.read(proc.stdout.fileno(), 4096)
+                    if not chunk:
+                        break
+                    output += chunk.decode(errors="replace")
+            self.assertIn("F 7113500", rig_lines, "output=" + repr(output) + " rig=" + repr(rig_lines))
+            self.assertIn("N0CALL - 7.1135>>", output, output)
             self.assertFalse(failures, failures)
         finally:
             proc.terminate()
