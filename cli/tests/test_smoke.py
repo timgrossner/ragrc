@@ -27,9 +27,14 @@ class CliSmokeTest(unittest.TestCase):
         command_port = command_listener.getsockname()[1]
         kiss_port = kiss_listener.getsockname()[1]
         rig_port = rig_listener.getsockname()[1]
+        udp_listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp_listener.bind(("127.0.0.1", 0))
+        udp_listener.setblocking(False)
+        logqso_port = udp_listener.getsockname()[1]
         transmitted = threading.Event()
         tuned = threading.Event()
         readback_confirmed = threading.Event()
+        rig_frequency = [7110000]
         failures = []
         connections = []
         reply = "hello from net"
@@ -135,9 +140,9 @@ class CliSmokeTest(unittest.TestCase):
 
         def rig_host():
             try:
-                current_frequency = 7110000
                 while True:
                     conn, _ = rig_listener.accept()
+                    current_frequency = rig_frequency[0]
                     connections.append(conn)
                     conn.settimeout(0.2)
                     buffer = b""
@@ -159,6 +164,7 @@ class CliSmokeTest(unittest.TestCase):
                                 conn.sendall(f"{current_frequency}\n".encode())
                             elif command.startswith("F "):
                                 current_frequency = int(command.split()[1])
+                                rig_frequency[0] = current_frequency
                                 conn.sendall(b"RPRT -5\n" if current_frequency == 7110000 else b"RPRT 0\n")
                                 tuned.set()
                                 break
@@ -180,7 +186,8 @@ class CliSmokeTest(unittest.TestCase):
         proc = subprocess.Popen(
             [binary, "--host", "127.0.0.1", "--kiss-port", str(kiss_port),
              "--command-port", str(command_port), "--call", "N0CALL", "--listen",
-             "--once", "outbound test", "--rig-host", "127.0.0.1", "--rig-port", str(rig_port)],
+             "--once", "outbound test", "--rig-host", "127.0.0.1", "--rig-port", str(rig_port),
+             "--logqso-port", str(logqso_port)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             bufsize=0,
         )
@@ -216,20 +223,43 @@ class CliSmokeTest(unittest.TestCase):
             while time.monotonic() < deadline and "F 14100000" not in rig_lines:
                 time.sleep(0.05)
             self.assertIn("F 14100000", rig_lines, repr(rig_lines))
+            rig_frequency[0] = 14200000
+            reads_before_prompt = rig_lines.count("f")
             proc.stdin.write(b"/frequency\n")
             proc.stdin.flush()
             deadline = time.monotonic() + 5
-            while time.monotonic() < deadline and "28.066 MHz" not in output:
+            while time.monotonic() < deadline and ("28.066 MHz" not in output or "N0CALL - 14.200>>" not in output):
                 ready, _, _ = select.select([proc.stdout], [], [], 0.2)
                 if ready:
                     chunk = os.read(proc.stdout.fileno(), 4096)
                     if not chunk:
                         break
                     output += chunk.decode(errors="replace")
+            self.assertIn("N0CALL - 14.200>>", output, "prompt did not reflect the latest rigctld frequency: " + output)
+            self.assertGreater(rig_lines.count("f"), reads_before_prompt, "prompt return did not query rigctld")
             for frequency in ("1.806", "3.566", "5.3465", "5.360", "5.4035", "7.066", "7.110", "10.146", "14.066", "14.110", "18.106", "28.066"):
                 self.assertIn(frequency + " MHz", output, output)
             self.assertIn("5.360 MHz - 9.15 watts ERP Maximum", output, output)
             self.assertNotIn("7.1135 MHz", output)
+            rig_frequency[0] = 14500000
+            reads_before_log = rig_lines.count("f")
+            proc.stdin.write(b"/logqso AG7EW\n")
+            proc.stdin.flush()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and "ADIF QSO sent" not in output:
+                ready, _, _ = select.select([proc.stdout], [], [], 0.2)
+                if ready:
+                    chunk = os.read(proc.stdout.fileno(), 4096)
+                    if not chunk:
+                        break
+                    output += chunk.decode(errors="replace")
+            ready, _, _ = select.select([udp_listener], [], [], 2)
+            self.assertTrue(ready, "ragrc did not send /logqso UDP record")
+            record, address = udp_listener.recvfrom(4096)
+            self.assertEqual(address[0], "127.0.0.1")
+            record = record.decode("ascii")
+            self.assertGreater(rig_lines.count("f"), reads_before_log, "/logqso did not refresh rigctld frequency")
+            self.assertIn("<FREQ:6>14.500", record, record)
             proc.stdin.write(b"/frequency 7.110\n")
             proc.stdin.flush()
             deadline = time.monotonic() + 8
@@ -260,6 +290,7 @@ class CliSmokeTest(unittest.TestCase):
             proc.stderr.close()
             for conn in connections:
                 conn.close()
+            udp_listener.close()
             command_listener.close()
             kiss_listener.close()
             rig_listener.close()

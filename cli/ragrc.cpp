@@ -165,7 +165,7 @@ std::string adifField(const std::string& name, const std::string& value)
     return "<" + name + ":" + std::to_string(value.size()) + ">" + value + " ";
 }
 
-std::optional<std::string> makeAdifQso(const std::string& remoteCall, const std::string& ownCall, std::time_t timestamp)
+std::optional<std::string> makeAdifQso(const std::string& remoteCall, const std::string& ownCall, std::time_t timestamp, uint64_t frequencyHz)
 {
     const std::string call = ragtime::protocol::normalCallsign(remoteCall);
     if (call.empty() || !std::all_of(call.begin(), call.end(), [](unsigned char ch) { return std::isalnum(ch) || ch == '/'; }))
@@ -176,9 +176,12 @@ std::optional<std::string> makeAdifQso(const std::string& remoteCall, const std:
     date << std::put_time(&utc, "%Y%m%d");
     std::ostringstream time;
     time << std::put_time(&utc, "%H%M%S");
+    const std::string frequencyMHz = ragtime::radio::formatMHz(frequencyHz);
+    const size_t suffix = frequencyMHz.find(" MHz");
+    const std::string frequency = suffix == std::string::npos ? frequencyMHz : frequencyMHz.substr(0, suffix);
     return adifField("CALL", call) + adifField("STATION_CALLSIGN", ownCall) +
            adifField("QSO_DATE", date.str()) + adifField("TIME_ON", time.str()) +
-           adifField("MODE", "RAGTIME") + "<EOR>\n";
+           adifField("FREQ", frequency) + adifField("MODE", "RAGTIME") + "<EOR>\n";
 }
 
 int sendUdpLoopback(int port, const std::string& payload)
@@ -478,7 +481,37 @@ int main(int argc, char** argv)
         }
         close(rigFd);
     }
+    auto refreshRigFrequency = [&]() {
+        int fd = connectTcp(options.rigHost, options.rigPort);
+        if (fd < 0)
+        {
+            frequencyKnown = false;
+            return;
+        }
+        std::string vfoReply;
+        std::string frequencyReply;
+        const bool vfoChecked = sendAll(fd, "\\chk_vfo\n") && readRigLine(fd, vfoReply);
+        if (vfoChecked)
+        {
+            rigVfo = vfoReply == "1" || vfoReply == "CHKVFO 1";
+            const std::string readCommand = rigVfo ? "f currVFO\n" : "f\n";
+            if (sendAll(fd, readCommand) && readRigLine(fd, frequencyReply))
+            {
+                const std::optional<uint64_t> frequency = ragtime::radio::parseFrequency(frequencyReply + " Hz");
+                if (frequency)
+                {
+                    currentFrequencyHz = *frequency;
+                    frequencyKnown = true;
+                    close(fd);
+                    return;
+                }
+            }
+        }
+        frequencyKnown = false;
+        close(fd);
+    };
     auto renderPrompt = [&]() {
+        refreshRigFrequency();
         std::string prompt = frequencyKnown ? promptText(normalized, currentFrequencyHz) : normalized + " - unknown>>";
         std::cout << "\r" << prompt << std::flush;
     };
@@ -837,15 +870,17 @@ int main(int argc, char** argv)
                             remoteCall.erase(0, first);
                             if (remoteCall.find_first_of(" \t") != std::string::npos)
                                 printSystem("Usage: /logqso <REMOTE_CALL>");
-                            else if (const auto record = makeAdifQso(remoteCall, normalized, std::time(nullptr)))
+                            else
                             {
-                                if (sendUdpLoopback(options.logqsoPort, *record) == 0)
+                                refreshRigFrequency();
+                                const auto record = makeAdifQso(remoteCall, normalized, std::time(nullptr), currentFrequencyHz);
+                                if (!record)
+                                    printSystem("Invalid remote callsign for /logqso");
+                                else if (sendUdpLoopback(options.logqsoPort, *record) == 0)
                                     printSystem("ADIF QSO sent via UDP to 127.0.0.1:" + std::to_string(options.logqsoPort));
                                 else
                                     printSystem("Could not send ADIF QSO via UDP to 127.0.0.1:" + std::to_string(options.logqsoPort));
                             }
-                            else
-                                printSystem("Invalid remote callsign for /logqso");
                         }
                         inputLines.clear();
                     }
