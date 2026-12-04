@@ -159,12 +159,12 @@ class CliSmokeTest(unittest.TestCase):
                                 conn.sendall(f"{current_frequency}\n".encode())
                             elif command.startswith("F "):
                                 current_frequency = int(command.split()[1])
-                                conn.sendall(b"RPRT -5\n" if current_frequency == 7113500 else b"RPRT 0\n")
+                                conn.sendall(b"RPRT -5\n" if current_frequency == 7110000 else b"RPRT 0\n")
                                 tuned.set()
                                 break
                             elif command == "f":
                                 conn.sendall(f"{current_frequency}\n".encode())
-                                if current_frequency == 7113500:
+                                if current_frequency == 7110000:
                                     readback_confirmed.set()
                                 break
                         # Keep reading this rigctld connection until the CLI closes it.
@@ -219,32 +219,34 @@ class CliSmokeTest(unittest.TestCase):
             proc.stdin.write(b"/frequency\n")
             proc.stdin.flush()
             deadline = time.monotonic() + 5
-            while time.monotonic() < deadline and "40m-2  7.1135 MHz" not in output:
+            while time.monotonic() < deadline and "28.066 MHz" not in output:
                 ready, _, _ = select.select([proc.stdout], [], [], 0.2)
                 if ready:
                     chunk = os.read(proc.stdout.fileno(), 4096)
                     if not chunk:
                         break
                     output += chunk.decode(errors="replace")
-            self.assertIn("Ragtime frequency presets", output, output)
-            self.assertIn("40m-2  7.1135 MHz", output, output)
-            proc.stdin.write(b"/frequency 40m-2\n")
+            for frequency in ("1.806", "3.566", "5.3465", "5.360", "5.4035", "7.066", "7.110", "10.146", "14.066", "14.110", "18.106", "28.066"):
+                self.assertIn(frequency + " MHz", output, output)
+            self.assertIn("5.360 MHz - 9.15 watts ERP Maximum", output, output)
+            self.assertNotIn("7.1135 MHz", output)
+            proc.stdin.write(b"/frequency 7.110\n")
             proc.stdin.flush()
             deadline = time.monotonic() + 8
-            while time.monotonic() < deadline and "N0CALL - 7.1135>>" not in output:
+            while time.monotonic() < deadline and "F 7110000" not in rig_lines:
                 ready, _, _ = select.select([proc.stdout], [], [], 0.2)
                 if ready:
                     chunk = os.read(proc.stdout.fileno(), 4096)
                     if not chunk:
                         break
                     output += chunk.decode(errors="replace")
-            self.assertIn("F 7113500", rig_lines, "output=" + repr(output) + " rig=" + repr(rig_lines))
+            self.assertIn("F 7110000", rig_lines, "output=" + repr(output) + " rig=" + repr(rig_lines))
             deadline = time.monotonic() + 5
-            while time.monotonic() < deadline and "f" not in rig_lines[rig_lines.index("F 7113500") + 1:]:
+            while time.monotonic() < deadline and "f" not in rig_lines[rig_lines.index("F 7110000") + 1:]:
                 time.sleep(0.05)
-            self.assertIn("f", rig_lines[rig_lines.index("F 7113500") + 1:], "CLI did not verify its frequency readback: " + repr(rig_lines))
+            self.assertIn("f", rig_lines[rig_lines.index("F 7110000") + 1:], "CLI did not verify its frequency readback: " + repr(rig_lines))
             self.assertNotIn("refused the frequency change", output)
-            self.assertIn("N0CALL - 7.1135>>", output, output)
+            self.assertIn("N0CALL - 7.110>>", output, output)
             self.assertFalse(failures, failures)
         finally:
             proc.terminate()
@@ -407,7 +409,7 @@ class CliSmokeTest(unittest.TestCase):
             time.sleep(0.2)
             self.assertEqual(bytes(outbound[start:]), b"", "slash-prefixed input reached the modem")
             os.write(master_fd, b"/frequency presets\n")
-            wait_output("Ragtime frequency presets")
+            wait_output("Frequency presets (MHz)")
             start = len(output)
             os.write(master_fd, b"\x1b[A")
             wait_new_output(start, "N0CALL - unknown>>/frequency presets")

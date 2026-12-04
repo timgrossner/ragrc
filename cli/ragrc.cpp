@@ -307,17 +307,14 @@ std::optional<uint64_t> frequencyPreset(const std::string& name)
         uint64_t hz;
     };
     static const Preset presets[] = {
-        {"80m", 3583000},
-        {"40m-1", 7090000}, {"40m-2", 7113500},
-        {"30m", 10146000},
-        {"20m-1", 14089000}, {"20m-2", 14129500},
-        {"17m", 18091000},
-        {"15m-1", 21085000}, {"15m-2", 21119500}, {"15m-3", 21175500},
-        {"12m", 24903000},
-        {"10m", 28100000},
-        {"60m-chan1", 5330500}, {"60m-chan2", 5346500},
-        {"60m-chan3", 5371500}, {"60m-chan4", 5403500},
-        {"60m-segment", 5359000},
+        {"1.806", 1806000},
+        {"3.566", 3566000},
+        {"5.3465", 5346500}, {"5.360", 5360000}, {"5.4035", 5403500},
+        {"7.066", 7066000}, {"7.110", 7110000},
+        {"10.146", 10146000},
+        {"14.066", 14066000}, {"14.110", 14110000},
+        {"18.106", 18106000},
+        {"28.066", 28066000},
     };
     std::string key = name;
     const auto first = key.find_first_not_of(" \t\r\n");
@@ -336,24 +333,26 @@ std::string frequencyPresetList()
     {
         const char* name;
         uint64_t hz;
+        const char* note;
     };
     static const Preset presets[] = {
-        {"80m", 3583000},
-        {"40m-1", 7090000}, {"40m-2", 7113500},
-        {"30m", 10146000},
-        {"20m-1", 14089000}, {"20m-2", 14129500},
-        {"17m", 18091000},
-        {"15m-1", 21085000}, {"15m-2", 21119500}, {"15m-3", 21175500},
-        {"12m", 24903000},
-        {"10m", 28100000},
-        {"60m-chan1", 5330500}, {"60m-chan2", 5346500},
-        {"60m-chan3", 5371500}, {"60m-chan4", 5403500},
-        {"60m-segment", 5359000},
+        {"1.806", 1806000, ""},
+        {"3.566", 3566000, ""},
+        {"5.3465", 5346500, ""},
+        {"5.360", 5360000, " - 9.15 watts ERP Maximum"},
+        {"5.4035", 5403500, ""},
+        {"7.066", 7066000, ""},
+        {"7.110", 7110000, ""},
+        {"10.146", 10146000, ""},
+        {"14.066", 14066000, ""},
+        {"14.110", 14110000, ""},
+        {"18.106", 18106000, ""},
+        {"28.066", 28066000, ""},
     };
     std::ostringstream out;
-    out << "Ragtime frequency presets (US dial MHz; listen first):";
+    out << "Frequency presets (MHz):";
     for (const Preset& preset : presets)
-        out << "\n  " << preset.name << "  " << ragtime::radio::formatMHz(preset.hz);
+        out << "\n  " << preset.name << " MHz" << preset.note;
     return out.str();
 }
 
@@ -861,8 +860,8 @@ int main(int argc, char** argv)
                         }
                         else
                         {
-                            hz = parseCommandFrequency(argument);
-                            if (!hz) hz = frequencyPreset(argument);
+                            hz = frequencyPreset(argument);
+                            if (!hz) hz = parseCommandFrequency(argument);
                             if (!hz)
                                 printSystem("Usage: /frequency <MHz|kHz|Hz|preset>; use /frequency presets to list Ragtime presets");
                             else if (link.ptt())
