@@ -49,6 +49,8 @@ Commands are entered at the interactive prompt and handled locally. They are not
 
 Frequency tuning connects to `rigctld` at `127.0.0.1:4532` by default; override this with `--rig-host` and `--rig-port`. QSO logging sends to UDP localhost; it does not persist the record itself. These slash commands require an interactive session after the Data2G broadcast group opens.
 
-## Upstream core
+## Upstream core, credits, and references
 
-Ragrc reuses the Ragtime project's core library from the pinned upstream commit in `CMakeLists.txt`. Ragtime is distributed under the MIT license; its upstream license is included as `LICENSE`.
+Ragrc uses the `ragtime_core` library and Data2G protocol/transport code from [Ragtime](https://github.com/baitisj/ragtime), maintained by [Jeff Baitis (AG7EW, @baitisj)](https://github.com/baitisj). CMake fetches a pinned Ragtime revision (`8e33a5c45f497cf97f72bac3278e88fc91e3c6af`) so builds use a reproducible upstream source version; see the [pinned core source](https://github.com/baitisj/ragtime/tree/8e33a5c45f497cf97f72bac3278e88fc91e3c6af/core) and [dependency declaration](CMakeLists.txt).
+
+Ragtime is distributed under the [MIT License](https://github.com/baitisj/ragtime/blob/main/LICENSE); the upstream license is included in this repository as `LICENSE`. Ragrc is a separate terminal client; this attribution credits the upstream library and protocol implementation, not authorship of Ragrc. For the modem and host that Ragtime and Ragrc communicate with, see [Data2G by Andrew Rodland (KC2G)](https://github.com/arodland/Data2G).
