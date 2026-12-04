@@ -401,6 +401,11 @@ class CliSmokeTest(unittest.TestCase):
 
         try:
             wait_output("N0CALL - unknown>>")
+            start = len(outbound)
+            os.write(master_fd, b"/unknown-command must-not-transmit\n")
+            wait_output("Unknown command: /unknown-command must-not-transmit")
+            time.sleep(0.2)
+            self.assertEqual(bytes(outbound[start:]), b"", "slash-prefixed input reached the modem")
             os.write(master_fd, b"/frequency presets\n")
             wait_output("Ragtime frequency presets")
             start = len(output)
@@ -451,6 +456,12 @@ class CliSmokeTest(unittest.TestCase):
             self.assertRegex(record, r"<QSO_DATE:8>\d{8}")
             self.assertRegex(record, r"<TIME_ON:6>\d{6}")
             self.assertTrue(record.endswith("<EOR>\n"), repr(record))
+            os.write(master_fd, b"/quit\n")
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and proc.poll() is None:
+                time.sleep(0.05)
+            self.assertIsNotNone(proc.poll(), "ragrc did not exit after /quit")
+            self.assertEqual(proc.returncode, 0, proc.stderr.read().decode(errors="replace"))
             self.assertFalse(failures, failures)
         finally:
             stop.set()
@@ -468,6 +479,17 @@ class CliSmokeTest(unittest.TestCase):
             udp_listener.close()
             command_listener.close()
             kiss_listener.close()
+
+    def test_slash_prefixed_once_is_rejected_before_connection(self):
+        binary = os.environ.get("RAGRC_BINARY", "ragrc")
+        if not os.path.isfile(binary):
+            binary = os.path.abspath(binary)
+        proc = subprocess.run(
+            [binary, "--call", "N0CALL", "--once", "/frequency presets"],
+            text=True, capture_output=True, timeout=3,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("reserved for commands", proc.stderr)
 
     def test_broadcast_message_is_encoded_and_acknowledged(self):
         binary = os.environ.get("RAGRC_BINARY", "ragrc")

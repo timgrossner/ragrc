@@ -57,7 +57,7 @@ void usage(std::ostream& out)
            "Connect to data2g-host, send broadcast text, and print received chat.\n"
            "Without --once, type messages on stdin; Ctrl-D exits.\n"
            "With --listen, stay connected after --once and keep printing received chat.\n"
-           "Interactive commands: /frequency <MHz|kHz|Hz>; /logqso <REMOTE_CALL> sends an ADIF QSO via UDP to localhost (default port 2333).\n";
+           "Interactive commands: /frequency <MHz|kHz|Hz>; /logqso <REMOTE_CALL> sends an ADIF QSO via UDP to localhost (default port 2333); /quit exits.\n";
 }
 
 bool portValue(const char* text, int& out)
@@ -426,6 +426,12 @@ int main(int argc, char** argv)
 {
     Options options;
     if (!parse(argc, argv, options)) return argc > 1 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h") ? 0 : 2;
+
+    if (options.once && !options.once->empty() && options.once->front() == '/')
+    {
+        std::cerr << "Slash-prefixed input is reserved for commands and cannot be sent with --once; use interactive stdin.\n";
+        return 2;
+    }
 
     const std::string normalized = ragtime::protocol::normalCallsign(options.call);
     if (normalized.empty())
@@ -814,7 +820,13 @@ int main(int argc, char** argv)
                     std::string line = inputBuffer.substr(0, newline);
                     if (!line.empty() && line.back() == '\r') line.pop_back();
                     const std::string historyEntry = line;
-                    if (line.rfind("/logqso", 0) == 0 &&
+                    if (line == "/quit")
+                    {
+                        inputLines.clear();
+                        stdinOpen = false;
+                        onceFinished = true;
+                    }
+                    else if (line.rfind("/logqso", 0) == 0 &&
                         (line.size() == 7 || line[7] == ' ' || line[7] == '\t'))
                     {
                         std::string remoteCall = line.substr(7);
@@ -866,6 +878,8 @@ int main(int argc, char** argv)
                         }
                         inputLines.clear();
                     }
+                    else if (!line.empty() && line.front() == '/')
+                        printSystem("Unknown command: " + line);
                     else if (!line.empty()) inputLines.push_back(std::move(line));
                     if (!historyEntry.empty() && (inputHistory.empty() || inputHistory.back() != historyEntry))
                         inputHistory.push_back(historyEntry);
